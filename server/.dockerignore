@@ -1,0 +1,13 @@
+.env
+.env.*
+node_modules
+dist
+test
+coverage
+*.log
+logs
+.git
+DS_Store
+.DS_Store
+Dockerfile
+.dockerignore
