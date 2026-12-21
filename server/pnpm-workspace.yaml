@@ -1,0 +1,7 @@
+allowBuilds:
+  "@nestjs/core": true
+  '@scarf/scarf': false
+  bcrypt: true
+  unrs-resolver: true
+overrides:
+  "@nestjs/swagger>js-yaml": "^5.4.1"
