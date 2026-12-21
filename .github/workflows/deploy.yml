@@ -1,0 +1,118 @@
+name: Deploy
+
+on:
+  push:
+    branches: [ main, feat/aws-deploy ]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::195729205729:role/wtd-github-deploy' }}
+  ECR_REGISTRY: ${{ vars.ECR_REGISTRY || '195729205729.dkr.ecr.us-east-1.amazonaws.com' }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      - name: Build and push images
+        run: |
+          set -euo pipefail
+          docker build -t "$ECR_REGISTRY/wts-server:$IMAGE_TAG" ./server
+          docker push "$ECR_REGISTRY/wts-server:$IMAGE_TAG"
+          docker build -t "$ECR_REGISTRY/wts-client:$IMAGE_TAG" ./client
+          docker push "$ECR_REGISTRY/wts-client:$IMAGE_TAG"
+
+      - name: Resolve EC2 instance
+        run: |
+          set -euo pipefail
+          if [ -n "${{ vars.EC2_INSTANCE_ID }}" ]; then
+            echo "INSTANCE_ID=${{ vars.EC2_INSTANCE_ID }}" >> "$GITHUB_ENV"
+          else
+            INSTANCE_ID="$(aws ec2 describe-instances \
+              --filters "Name=tag:Name,Values=workout-tracker" "Name=instance-state-name,Values=running" \
+              --query 'Reservations[0].Instances[0].InstanceId' --output text)"
+            echo "INSTANCE_ID=$INSTANCE_ID" >> "$GITHUB_ENV"
+          fi
+          test -n "$INSTANCE_ID"
+
+      - name: Wait for SSM online
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            PING="$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null || true)"
+            echo "SSM ping attempt $i: $PING"
+            if [ "$PING" = "Online" ]; then exit 0; fi
+            sleep 5
+          done
+          echo "Instance not online in SSM" >&2
+          exit 1
+
+      - name: Deploy via SSM
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_REF_NAME}"
+          PARAMS="{\"commands\":[\"cd /opt/workout-tracker && git fetch origin ${BRANCH} && git reset --hard origin/${BRANCH} && bash infra/deploy.sh ${IMAGE_TAG}\"]}"
+          COMMAND_ID="$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy $IMAGE_TAG" \
+            --parameters "$PARAMS" \
+            --query 'Command.CommandId' --output text)"
+          echo "SSM command: $COMMAND_ID"
+          STATUS=Pending
+          for i in $(seq 1 120); do
+            STATUS="$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+              --query 'Status' --output text 2>/dev/null || echo Pending)"
+            if [ "$STATUS" = "Success" ] || [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              break
+            fi
+            sleep 5
+          done
+          echo "SSM status: $STATUS"
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+            --query 'StandardOutputContent' --output text
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+            --query 'StandardErrorContent' --output text
+          [ "$STATUS" = "Success" ]
+
+      - name: Smoke test public endpoint
+        run: |
+          set -euo pipefail
+          PUBLIC_IP="$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+          for i in $(seq 1 30); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://$PUBLIC_IP/" || true)"
+            echo "Smoke test attempt $i: HTTP $CODE"
+            if [ "$CODE" = "200" ]; then exit 0; fi
+            sleep 5
+          done
+          echo "Public endpoint did not return 200" >&2
+          exit 1
