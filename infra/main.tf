@@ -225,6 +225,12 @@ data "aws_iam_policy_document" "github_deploy_permissions" {
   }
 
   statement {
+    sid       = "SsmDescribeInstanceInformation"
+    actions   = ["ssm:DescribeInstanceInformation"]
+    resources = ["*"]
+  }
+
+  statement {
     sid     = "SsmSendCommand"
     actions = ["ssm:SendCommand"]
     resources = [
