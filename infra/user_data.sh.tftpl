@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+
+dnf install -y docker git unzip
+systemctl enable --now docker
+
+mkdir -p /usr/libexec/docker/cli-plugins
+curl -fSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64" \
+  -o /usr/libexec/docker/cli-plugins/docker-compose
+chmod +x /usr/libexec/docker/cli-plugins/docker-compose
+
+curl -fSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install
+docker compose version
+/usr/local/bin/aws --version
+
+if [ ! -d /opt/workout-tracker/.git ]; then
+  rm -rf /opt/workout-tracker
+  git clone https://github.com/${github_owner}/${github_repo}.git /opt/workout-tracker
+fi
+
+cat > /opt/workout-tracker/.env <<'EOF'
+ECR_REGISTRY=${ecr_registry}
+IMAGE_TAG=latest
+DB_USER=${db_user}
+DB_PASS=${db_pass}
+DB_NAME=${db_name}
+JWT_SECRET=${jwt_secret}
+EOF
+chmod 600 /opt/workout-tracker/.env
+
+/usr/local/bin/aws ecr get-login-password --region ${aws_region} \
+  | docker login --username AWS --password-stdin ${ecr_registry}
+
+touch /var/lib/wtd-userdata-ready
