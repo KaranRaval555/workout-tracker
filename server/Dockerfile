@@ -17,6 +17,7 @@ ENV PORT=3000
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node migrations ./migrations
 USER node
 
 EXPOSE 3000
